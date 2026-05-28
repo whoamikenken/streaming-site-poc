@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>Live Stream</title>
+  <style>
+    *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; overflow: hidden; background: #000; }
+    body { display: flex; justify-content: center; align-items: center; }
+    #wrapper { width: 100%; height: 100%; position: relative; display: flex; justify-content: center; align-items: center; }
+    video { width: 100%; height: 100%; display: block; object-fit: contain; background: #000; }
+    .status { position: absolute; top: 16px; left: 16px; padding: 6px 12px; border-radius: 4px; font-size: 13px; font-weight: 600; pointer-events: none; z-index: 10; transition: opacity 0.4s; font-family: sans-serif; }
+    .status.loading { background: rgba(255,152,0,0.85); color: #000; }
+    .status.live { background: rgba(76,175,80,0.85); color: #fff; opacity: 0; }
+    .status.error { background: rgba(244,67,54,0.85); color: #fff; }
+    .prompt { display: none; position: absolute; bottom: 60px; left: 50%; transform: translateX(-50%); background: rgba(0,0,0,0.8); color: #fff; padding: 10px 24px; border-radius: 6px; font-size: 16px; font-family: sans-serif; z-index: 30; white-space: nowrap; }
+    .error-box { display: none; position: absolute; top: 50%; left: 50%; transform: translate(-50%,-50%); color: rgba(255,255,255,0.7); text-align: center; z-index: 20; pointer-events: none; font-family: sans-serif; }
+    .error-box.show { display: block; }
+    .error-box h2 { font-size: 1.5rem; margin-bottom: 8px; }
+    .error-box p  { font-size: 0.9rem; color: rgba(255,255,255,0.5); }
+    .debug { position: absolute; bottom: 16px; right: 16px; font-family: monospace; font-size: 11px; color: rgba(255,255,255,0.4); z-index: 10; pointer-events: none; }
+  </style>
+</head>
+<body>
+
+  <div id="wrapper">
+    <video id="video" autoplay playsinline muted></video>
+    <div id="status" class="status loading">● CONNECTING</div>
+    <div id="prompt" class="prompt">Press any button for sound 🔊</div>
+    <div id="error-box" class="error-box">
+      <h2>Stream Offline</h2>
+      <p id="error-text"></p>
+    </div>
+    <div id="debug" class="debug"></div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
+  <script>
+    (function () {
+      var URL = 'https://oven-studio-ntt.b-cdn.net/app/obs-host/llhls.m3u8';
+      var video = document.getElementById('video');
+      var status = document.getElementById('status');
+      var prompt = document.getElementById('prompt');
+      var errorBox = document.getElementById('error-box');
+      var errorText = document.getElementById('error-text');
+      var debug = document.getElementById('debug');
+
+      var ua = navigator.userAgent;
+      var isTV = /Tizen|SmartTV|SamsungBrowser|SamsungTV|SMART-TV|Web0S|NetCast|Opera TV|Viera/.test(ua);
+      var soundOn = false;
+      var hls = null;
+      var fallbackTimer = null;
+      var reloadTimer = null;
+      var recovering = false;
+
+      function log(msg) {
+        console.log(msg);
+        debug.textContent = msg;
+      }
+
+      // === Fullscreen ===
+
+      function goFullscreen() {
+        if (document.fullscreenElement || document.webkitFullscreenElement) return;
+        var el = document.documentElement;
+        try {
+          if (el.requestFullscreen) el.requestFullscreen();
+          else if (el.webkitRequestFullscreen) el.webkitRequestFullscreen();
+          else if (el.msRequestFullscreen) el.msRequestFullscreen();
+        } catch(e) {}
+      }
+
+      // === Sound ===
+
+      function unmute() {
+        if (soundOn) return;
+        video.muted = false;
+        video.volume = 1.0;
+        soundOn = true;
+        prompt.style.display = 'none';
+        log('SOUND ON');
+      }
+
+      function showPrompt() {
+        if (!soundOn) prompt.style.display = 'block';
+      }
+
+      // === UI ===
+
+      function setStatus(text, cls) {
+        status.textContent = text;
+        status.className = 'status ' + cls;
+      }
+
+      function showError(msg) {
+        setStatus('● ERROR', 'error');
+        errorBox.classList.add('show');
+        errorText.textContent = msg;
+      }
+
+      function hideError() {
+        errorBox.classList.remove('show');
+      }
+
+      // ================================================================
+      // HLS.JS — conservative config for maximum TV compatibility
+      // ================================================================
+
+      function startHlsJs() {
+        log('HLS.JS starting...');
+        setStatus('● HLS.JS', 'loading');
+        hideError();
+        recovering = false;
+
+        if (hls) { hls.destroy(); hls = null; }
+
+        hls = new Hls({
+          // Live-edge tuned — close to real-time while stable on TVs
+          lowLatencyMode: false,
+          liveSyncDurationCount: 2,
+          liveMaxLatencyDurationCount: 5,
+          maxBufferLength: 20,
+          maxMaxBufferLength: 30,
+          // Pull fragments aggressively
+          startFragPrefetch: true,
+          // Reliability
+          manifestLoadingTimeOut: 30000,
+          manifestLoadingMaxRetry: 20,
+          manifestLoadingRetryDelay: 1000,
+          levelLoadingTimeOut: 30000,
+          levelLoadingMaxRetry: 20,
+          levelLoadingRetryDelay: 1000,
+          fragLoadingTimeOut: 30000,
+          fragLoadingMaxRetry: 20,
+          // Disable features that can cause issues on older hardware
+          enableWorker: false,
+          enableSoftwareAES: false,
+          // Debug
+          debug: false
+        });
+
+        hls.loadSource(URL);
+        hls.attachMedia(video);
+
+        hls.on(Hls.Events.MANIFEST_PARSED, function(event, data) {
+          log('Manifest OK — ' + data.levels.length + ' level(s)');
+          setStatus('● CONNECTED', 'loading');
+          video.play().then(function() {
+            log('Playing');
+            if (isTV) { goFullscreen(); showPrompt(); }
+          }).catch(function(e) {
+            log('Play blocked: ' + e.message);
+            // TV browsers: video may need muted to start
+            video.muted = true;
+            video.play().then(function() {
+              log('Playing (muted)');
+              showPrompt();
+            }).catch(function(e2) {
+              showError('Playback blocked — ' + e2.message);
+            });
+          });
+        });
+
+        hls.on(Hls.Events.LEVEL_LOADED, function(event, data) {
+          log('Level loaded — ' + (data.details.live ? 'LIVE' : 'VOD'));
+        });
+
+        hls.on(Hls.Events.FRAG_BUFFERED, function() {
+          if (!recovering) {
+            setStatus('● LIVE', 'live');
+            hideError();
+          }
+        });
+
+        hls.on(Hls.Events.ERROR, function(event, data) {
+          log('HLS error: ' + data.details + (data.fatal ? ' FATAL' : ''));
+
+          if (data.fatal) {
+            switch (data.type) {
+              case Hls.ErrorTypes.NETWORK_ERROR:
+                log('Network error — retrying...');
+                recovering = true;
+                setStatus('● RECONNECTING', 'loading');
+                hls.startLoad();
+                break;
+              case Hls.ErrorTypes.MEDIA_ERROR:
+                log('Media error — recovering...');
+                recovering = true;
+                setStatus('● RECOVERING', 'loading');
+                hls.recoverMediaError();
+                break;
+              default:
+                // Full restart
+                log('Fatal — restarting in 3s...');
+                showError('Stream error — restarting...');
+                if (reloadTimer) clearTimeout(reloadTimer);
+                reloadTimer = setTimeout(function() {
+                  log('Restarting...');
+                  startHlsJs();
+                }, 3000);
+                break;
+            }
+          }
+        });
+
+        // Drift correction — every 15s, nudges if >8s behind
+        var driftCheck = setInterval(function() {
+          if (recovering) return;
+          if (!video.seekable || video.seekable.length === 0) return;
+          var edge = video.seekable.end(video.seekable.length - 1);
+          var drift = edge - video.currentTime;
+          if (drift > 8 && !video.seeking) {
+            log('Drift ' + drift.toFixed(1) + 's — re-syncing to edge');
+            video.currentTime = edge - 2;
+          }
+        }, 15000);
+
+        // Cleanup old interval on restart
+        if (hls._driftCheck) clearInterval(hls._driftCheck);
+        hls._driftCheck = driftCheck;
+      }
+
+      // === NATIVE HLS fallback attempt ===
+
+      function tryNativeHls() {
+        log('Trying native HLS...');
+        setStatus('● NATIVE TRY', 'loading');
+
+        video.src = URL;
+        video.load();
+
+        // If native HLS works, we'll see 'playing' within 8 seconds
+        fallbackTimer = setTimeout(function() {
+          log('Native HLS timeout — falling back to hls.js');
+          video.removeAttribute('src');
+          video.load();
+          startHlsJs();
+        }, 8000);
+      }
+
+      // === Video events ===
+
+      video.addEventListener('playing', function() {
+        setStatus('● LIVE', 'live');
+        hideError();
+        recovering = false;
+
+        // If native HLS is working, cancel the hls.js fallback
+        if (fallbackTimer) {
+          clearTimeout(fallbackTimer);
+          fallbackTimer = null;
+          log('Native HLS playing OK');
+        }
+
+        if (!soundOn) { setTimeout(showPrompt, 1500); }
+      });
+
+      video.addEventListener('waiting', function() {
+        if (!recovering) setStatus('● BUFFERING', 'loading');
+      });
+
+      video.addEventListener('stalled', function() {
+        log('Video stalled');
+        if (hls) {
+          // Let hls.js handle it via its error recovery
+        } else {
+          // Native HLS stalled — switch to hls.js
+          log('Native stalled — switching to hls.js');
+          startHlsJs();
+        }
+      });
+
+      video.addEventListener('error', function(e) {
+        log('Video element error');
+        if (!hls) {
+          // Native HLS failed — switch to hls.js
+          showError('Native HLS failed — trying hls.js...');
+          setTimeout(startHlsJs, 1000);
+        }
+      });
+
+      // === User interaction — sound + fullscreen ===
+
+      document.addEventListener('click', function() { unmute(); goFullscreen(); });
+      document.addEventListener('touchstart', function() { unmute(); goFullscreen(); });
+      document.addEventListener('keydown', function(e) {
+        unmute();
+        goFullscreen();
+        // Media keys
+        if (e.keyCode === 415 || e.keyCode === 179 || e.keyCode === 19) {
+          video.paused ? video.play() : video.pause();
+        }
+      });
+
+      // === START ===
+
+      if (Hls.isSupported()) {
+        // hls.js works → use it directly (most reliable)
+        log('hls.js supported — using it directly');
+        startHlsJs();
+      } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+        // Safari / iOS / some TVs → native HLS with fallback
+        log('Native HLS supported — trying with hls.js fallback');
+        tryNativeHls();
+      } else {
+        // Last resort
+        showError('HLS not supported in this browser');
+      }
+    })();
+  </script>
+
+</body>
+</html>

@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>Live Stream — LL-HLS</title>
+  <style>
+    *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; overflow: hidden; background: #000; }
+    body { display: flex; justify-content: center; align-items: center; }
+    #wrapper { width: 100%; height: 100%; position: relative; display: flex; justify-content: center; align-items: center; }
+    video { width: 100%; height: 100%; display: block; object-fit: contain; background: #000; }
+    .status { position: absolute; top: 16px; left: 16px; padding: 6px 12px; border-radius: 4px; font-size: 13px; font-weight: 600; pointer-events: none; z-index: 10; transition: opacity 0.4s; font-family: sans-serif; }
+    .status.loading { background: rgba(255,152,0,0.85); color: #000; }
+    .status.live { background: rgba(76,175,80,0.85); color: #fff; opacity: 0; }
+    .status.drift { background: rgba(255,152,0,0.85); color: #000; opacity: 0; }
+    .status.error { background: rgba(244,67,54,0.85); color: #fff; }
+    .prompt { display: none; position: absolute; bottom: 60px; left: 50%; transform: translateX(-50%); background: rgba(0,0,0,0.8); color: #fff; padding: 10px 24px; border-radius: 6px; font-size: 16px; font-family: sans-serif; z-index: 30; white-space: nowrap; }
+    .error-box { display: none; position: absolute; top: 50%; left: 50%; transform: translate(-50%,-50%); color: rgba(255,255,255,0.7); text-align: center; z-index: 20; pointer-events: none; font-family: sans-serif; }
+    .error-box.show { display: block; }
+    .error-box h2 { font-size: 1.5rem; margin-bottom: 8px; }
+    .error-box p  { font-size: 0.9rem; color: rgba(255,255,255,0.5); }
+    .debug { position: absolute; bottom: 16px; right: 16px; font-family: monospace; font-size: 11px; color: rgba(255,255,255,0.4); z-index: 10; pointer-events: none; max-width: 60%; text-align: right; }
+  </style>
+</head>
+<body>
+
+  <div id="wrapper">
+    <video id="video" autoplay playsinline muted></video>
+    <div id="status" class="status loading">● CONNECTING</div>
+    <div id="prompt" class="prompt">Press any button for sound 🔊</div>
+    <div id="error-box" class="error-box">
+      <h2>Stream Offline</h2>
+      <p id="error-text"></p>
+    </div>
+    <div id="debug" class="debug"></div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
+  <script>
+    (function () {
+      var URL = 'https://oven-studio-ntt.b-cdn.net/app/obs-host/llhls.m3u8';
+      var video = document.getElementById('video');
+      var status = document.getElementById('status');
+      var prompt = document.getElementById('prompt');
+      var errorBox = document.getElementById('error-box');
+      var errorText = document.getElementById('error-text');
+      var debug = document.getElementById('debug');
+
+      var ua = navigator.userAgent;
+      var isTV = /Tizen|SmartTV|SamsungBrowser|SamsungTV|SMART-TV|Web0S|NetCast|Opera TV|Viera/.test(ua);
+      var soundOn = false;
+      var hls = null;
+      var driftTimer = null;
+      var latencyTimer = null;
+      var hasInitialSync = false;
+
+      function log(msg) {
+        console.log('[LL-HLS]', msg);
+        debug.textContent = msg;
+      }
+
+      // === Fullscreen ===
+
+      function goFullscreen() {
+        if (document.fullscreenElement || document.webkitFullscreenElement) return;
+        var el = document.documentElement;
+        try {
+          if (el.requestFullscreen) el.requestFullscreen();
+          else if (el.webkitRequestFullscreen) el.webkitRequestFullscreen();
+          else if (el.msRequestFullscreen) el.msRequestFullscreen();
+        } catch(e) {}
+      }
+
+      // === Sound ===
+
+      function unmute() {
+        if (soundOn) return;
+        video.muted = false;
+        video.volume = 1.0;
+        soundOn = true;
+        prompt.style.display = 'none';
+        log('SOUND ON');
+      }
+
+      function showPrompt() {
+        if (!soundOn) prompt.style.display = 'block';
+      }
+
+      // === UI ===
+
+      function setStatus(text, cls) {
+        status.textContent = text;
+        status.className = 'status ' + cls;
+      }
+
+      function showError(msg) {
+        setStatus('● ERROR', 'error');
+        errorBox.classList.add('show');
+        errorText.textContent = msg;
+      }
+
+      function hideError() {
+        errorBox.classList.remove('show');
+      }
+
+      // === Helper: find OvenPlayer-style video element reliably ===
+
+      function getVideo() {
+        return video;
+      }
+
+      // ================================================================
+      // LL-HLS ENGINE — aggressive low-latency config
+      // ================================================================
+
+      function startLlhls() {
+        log('LL-HLS starting...');
+        setStatus('● LL-HLS', 'loading');
+        hideError();
+        hasInitialSync = false;
+
+        if (hls) { hls.destroy(); hls = null; }
+        if (driftTimer) { clearInterval(driftTimer); driftTimer = null; }
+        if (latencyTimer) { clearInterval(latencyTimer); latencyTimer = null; }
+
+        hls = new Hls({
+          // LL-HLS specific
+          lowLatencyMode: true,
+          enableLowLatencyLowControlMode: true,
+          liveSyncDuration: 1.5,
+          liveMaxLatencyDuration: 3,
+          maxLiveSyncPlaybackRate: 1.15,
+          backBufferLength: 0.5,
+          // Reliability
+          manifestLoadingMaxRetry: 10,
+          levelLoadingMaxRetry: 10,
+          manifestLoadingTimeOut: 15000,
+          levelLoadingTimeOut: 15000,
+          fragLoadingTimeOut: 20000,
+          fragLoadingMaxRetry: 6,
+          // Network
+          startFragPrefetch: true,
+          testBandwidth: false,
+          // Disable for speed
+          enableWorker: true,
+          enableSoftwareAES: false,
+          debug: false
+        });
+
+        hls.loadSource(URL);
+        hls.attachMedia(video);
+
+        // --- HLS Events ---
+
+        hls.on(Hls.Events.MANIFEST_PARSED, function(event, data) {
+          log('Manifest OK — ' + data.levels.length + ' level(s) ' + (data.levels[0] ? data.levels[0].height + 'p' : ''));
+          setStatus('● CONNECTED', 'loading');
+          video.play().then(function() {
+            log('Playing — LL-HLS live');
+            if (isTV) { goFullscreen(); }
+          }).catch(function(e) {
+            log('Play blocked — trying muted');
+            video.muted = true;
+            video.play().then(function() {
+              showPrompt();
+            }).catch(function(e2) {
+              showError('Playback blocked — ' + e2.message);
+            });
+          });
+        });
+
+        hls.on(Hls.Events.ERROR, function(event, data) {
+          log('HLS: ' + data.details + (data.fatal ? ' [FATAL]' : ''));
+
+          if (data.fatal) {
+            switch (data.type) {
+              case Hls.ErrorTypes.NETWORK_ERROR:
+                log('Network — retrying load...');
+                setStatus('● RECONNECTING', 'drift');
+                hls.startLoad();
+                break;
+              case Hls.ErrorTypes.MEDIA_ERROR:
+                log('Media — recovering...');
+                setStatus('● RECOVERING', 'drift');
+                hls.recoverMediaError();
+                break;
+              default:
+                log('Fatal — full restart in 3s');
+                showError('Stream error — restarting...');
+                setTimeout(function() {
+                  startLlhls();
+                }, 3000);
+                break;
+            }
+          }
+        });
+
+        // ============================================================
+        // PERIODIC DRIFT WATCHDOG — hard sync if latency exceeds 3.5s
+        // ============================================================
+
+        driftTimer = setInterval(function() {
+          var v = getVideo();
+          if (!v || !v.seekable || v.seekable.length === 0) return;
+
+          var liveEdge = v.seekable.end(v.seekable.length - 1);
+          var currentLatency = liveEdge - v.currentTime;
+
+          if (currentLatency > 3.5) {
+            log('DRIFT ' + currentLatency.toFixed(2) + 's → hard sync');
+            setStatus('● RE-SYNC', 'drift');
+            v.currentTime = liveEdge - 1.0;
+            setTimeout(function() { setStatus('● LIVE', 'live'); }, 1500);
+          }
+        }, 5000);
+
+        // ============================================================
+        // CATCH-UP LOGIC — playbackRate ramp (every 500ms)
+        // ============================================================
+
+        latencyTimer = setInterval(function() {
+          var v = getVideo();
+          if (!v || !v.seekable || v.seekable.length === 0) return;
+
+          var liveEdge = v.seekable.end(v.seekable.length - 1);
+          var currentLatency = liveEdge - v.currentTime;
+
+          // Initial sync — jump to live edge on first seekable data
+          if (!hasInitialSync) {
+            hasInitialSync = true;
+            if (currentLatency > 1.0) {
+              log('INITIAL SYNC — ' + currentLatency.toFixed(2) + 's behind → jumping to live edge');
+              v.currentTime = liveEdge - 0.5;
+              v.playbackRate = 1.0;
+              return;
+            }
+          }
+
+          // Catch-up: increase playbackRate based on latency
+          if (currentLatency > 1.5 && currentLatency <= 3.5) {
+            var targetRate = currentLatency > 2.5 ? 1.1 : 1.05;
+            if (v.playbackRate !== targetRate) {
+              v.playbackRate = targetRate;
+              log('Catch-up: ' + targetRate + 'x (' + currentLatency.toFixed(2) + 's behind)');
+            }
+          } else if (currentLatency <= 1.2) {
+            // Caught up — reset to normal speed
+            if (v.playbackRate !== 1.0) {
+              v.playbackRate = 1.0;
+              log('Caught up — 1.0x');
+            }
+          }
+        }, 500);
+      }
+
+      // === Video events ===
+
+      video.addEventListener('playing', function() {
+        setStatus('● LIVE', 'live');
+        hideError();
+        if (!soundOn) { setTimeout(showPrompt, 1500); }
+      });
+
+      video.addEventListener('waiting', function() {
+        setStatus('● BUFFERING', 'loading');
+      });
+
+      // === User interaction — sound + fullscreen ===
+
+      document.addEventListener('click', function() { unmute(); goFullscreen(); });
+      document.addEventListener('touchstart', function() { unmute(); goFullscreen(); });
+      document.addEventListener('keydown', function(e) {
+        unmute();
+        goFullscreen();
+        if (e.keyCode === 415 || e.keyCode === 179 || e.keyCode === 19) {
+          video.paused ? video.play() : video.pause();
+        }
+      });
+
+      // === START ===
+
+      if (Hls.isSupported()) {
+        log('hls.js supported — starting LL-HLS');
+        startLlhls();
+      } else {
+        showError('hls.js not supported in this browser');
+      }
+    })();
+  </script>
+
+</body>
+</html>

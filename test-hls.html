@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>HLS.js Test</title>
+  <style>
+    body { background: #000; margin: 0; display: flex; justify-content: center; align-items: center; min-height: 100dvh; }
+    video { width: 100%; max-width: 1280px; aspect-ratio: 16/9; }
+    #status { position: fixed; top: 16px; left: 16px; padding: 6px 12px; border-radius: 4px; font-size: 13px; font-weight:600; font-family: sans-serif; z-index: 10; }
+    .loading { background: rgba(255,152,0,0.85); color: #000; }
+    .playing { background: rgba(76,175,80,0.85); color: #fff; }
+    .error { background: rgba(244,67,54,0.85); color: #fff; }
+  </style>
+</head>
+<body>
+  <div id="status" class="loading">● TESTING HLS.JS STANDALONE</div>
+  <video id="video" muted autoplay playsinline></video>
+
+  <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
+  <script>
+    var statusEl = document.getElementById('status');
+    var video = document.getElementById('video');
+    var url = 'https://oven-studio-ntt.b-cdn.net/app/obs-host/llhls.m3u8';
+
+    statusEl.textContent = '● Hls.isSupported: ' + Hls.isSupported();
+
+    if (Hls.isSupported()) {
+      var hls = new Hls({
+        lowLatencyMode: true,
+        liveSyncDuration: 1.5,
+        liveMaxLatencyDuration: 3
+      });
+
+      hls.loadSource(url);
+      hls.attachMedia(video);
+
+      hls.on(Hls.Events.MEDIA_ATTACHED, function () {
+        console.log('HLS: media attached');
+        statusEl.textContent = '● MEDIA ATTACHED';
+      });
+
+      hls.on(Hls.Events.MANIFEST_PARSED, function (event, data) {
+        console.log('HLS: manifest parsed', data.levels.length, 'quality levels');
+        statusEl.textContent = '● MANIFEST OK — ' + data.levels.length + ' levels, ' + (data.levels[0] ? data.levels[0].height + 'p' : '?');
+        video.play().catch(function(e){ console.log('Autoplay prevented:', e.message); });
+      });
+
+      hls.on(Hls.Events.ERROR, function (event, data) {
+        console.error('HLS error:', data.type, data.details, data.fatal);
+        statusEl.textContent = '● HLS ERROR: ' + data.details;
+        statusEl.className = 'error';
+        if (data.fatal) {
+          console.log('Fatal error, attempting recover...');
+        }
+      });
+
+      video.addEventListener('playing', function () {
+        statusEl.textContent = '● PLAYING';
+        statusEl.className = 'playing';
+      });
+    } else {
+      statusEl.textContent = '● HLS NOT SUPPORTED — trying native';
+      statusEl.className = 'error';
+      video.src = url;
+    }
+  </script>
+</body>
+</html>
